@@ -3,6 +3,8 @@
 {-# LANGUAGE ExistentialQuantification #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE AllowAmbiguousTypes #-}
 module Test.Tasty.Core
   ( FailureReason(..)
   , Outcome(..)
@@ -200,7 +202,7 @@ emptyProgress = Progress mempty 0.0
 -- the provider.
 --
 -- @since 0.1
-class Typeable t => IsTest t where
+class Typeable t => IsTest m t where
   -- | Run the test
   --
   -- This method should cleanly catch any exceptions in the code to test, and
@@ -211,11 +213,11 @@ class Typeable t => IsTest t where
   run
     :: OptionSet -- ^ options
     -> t -- ^ the test to run
-    -> (Progress -> IO ()) -- ^ a callback to report progress.
+    -> (Progress -> m ()) -- ^ a callback to report progress.
     -> IO Result
 
   -- | The list of options that affect execution of tests of this type
-  testOptions :: Tagged t [OptionDescription]
+  testOptions :: Proxy m -> Tagged t [OptionDescription]
 
 -- | The name of a test or a group of tests.
 --
@@ -300,25 +302,25 @@ instance IsOption ExecutionMode where
 -- Groups can be created using 'testGroup'.
 --
 -- @since 0.1
-data TestTree
-  = forall t . IsTest t => SingleTest TestName t
+data TestTree m
+  = forall t . IsTest m t => SingleTest TestName t
     -- ^ A single test of some particular type
-  | TestGroup TestName [TestTree]
+  | TestGroup TestName [TestTree m]
     -- ^ Assemble a number of tests into a cohesive group
-  | PlusTestOptions (OptionSet -> OptionSet) TestTree
+  | PlusTestOptions (OptionSet -> OptionSet) (TestTree m)
     -- ^ Add some options to child tests
-  | forall a . WithResource (ResourceSpec a) (IO a -> TestTree)
+  | forall a . WithResource (ResourceSpec a) (IO a -> TestTree m)
     -- ^ Acquire the resource before the tests in the inner tree start and
     -- release it after they finish. The tree gets an `IO` action which
     -- yields the resource, although the resource is shared across all the
     -- tests.
     --
     -- @since 0.5
-  | AskOptions (OptionSet -> TestTree)
+  | AskOptions (OptionSet -> TestTree m)
     -- ^ Ask for the options and customize the tests based on them.
     --
     -- @since 0.6
-  | After DependencyType Expr TestTree
+  | After DependencyType Expr (TestTree m)
     -- ^ Only run after all tests that match a given pattern finish
     -- (and, depending on the 'DependencyType', succeed).
     --
@@ -328,16 +330,16 @@ data TestTree
 -- parallel. For sequential execution, see 'sequentialTestGroup'.
 --
 -- @since 0.1
-testGroup :: TestName -> [TestTree] -> TestTree
+testGroup :: TestName -> [TestTree m] -> TestTree m
 testGroup = TestGroup
 
 {-# DEPRECATED sequentialTestGroup "Use dependentTestGroup instead" #-}
 -- | Legacy name for 'dependentTestGroup'.
 --
 -- @since 1.5
-sequentialTestGroup :: TestName -> DependencyType -> [TestTree] -> TestTree
+sequentialTestGroup :: TestName -> DependencyType -> [TestTree m] -> TestTree m
 sequentialTestGroup = dependentTestGroup
-  
+
 -- | Create a named group of test cases or other groups. Tests are executed in
 -- order and each test is considered a dependency of the next one. If a filter
 -- is applied, any dependencies are run too, even if they would otherwise not
@@ -351,7 +353,7 @@ sequentialTestGroup = dependentTestGroup
 -- might possibly be ignored.
 --
 -- @since 1.5
-dependentTestGroup :: TestName -> DependencyType -> [TestTree] -> TestTree
+dependentTestGroup :: TestName -> DependencyType -> [TestTree m] -> TestTree m
 dependentTestGroup nm depType = setDependent . TestGroup nm . map setParallel
  where
   setParallel = PlusTestOptions (setOption $ Independent Parallel)
@@ -364,7 +366,7 @@ dependentTestGroup nm depType = setDependent . TestGroup nm . map setParallel
 -- Note that this is will only work when used with the default `TestManager`.
 -- If you use another manager, like `tasty-rerun` for instance, the fact that
 -- these tests should be run in the given order might possibly be ignored.
-inOrderTestGroup :: TestName -> [TestTree] -> TestTree
+inOrderTestGroup :: TestName -> [TestTree m] -> TestTree m
 inOrderTestGroup nm = setSequential . TestGroup nm . map setParallel
  where
   setParallel = PlusTestOptions (setOption $ Independent Parallel)
@@ -386,8 +388,8 @@ inOrderTestGroup nm = setSequential . TestGroup nm . map setParallel
 after_
   :: DependencyType -- ^ whether to run the tests even if some of the dependencies fail
   -> Expr -- ^ the pattern
-  -> TestTree -- ^ the subtree that depends on other tests
-  -> TestTree -- ^ the subtree annotated with dependency information
+  -> TestTree m -- ^ the subtree that depends on other tests
+  -> TestTree m -- ^ the subtree annotated with dependency information
 after_ = After
 
 -- | The 'after' combinator declares dependencies between tests.
@@ -437,8 +439,8 @@ after_ = After
 after
   :: DependencyType -- ^ whether to run the tests even if some of the dependencies fail
   -> String -- ^ the pattern
-  -> TestTree -- ^ the subtree that depends on other tests
-  -> TestTree -- ^ the subtree annotated with dependency information
+  -> TestTree m -- ^ the subtree that depends on other tests
+  -> TestTree m -- ^ the subtree annotated with dependency information
 after deptype s =
   case parseExpr s of
     Nothing -> error $ "Could not parse pattern " ++ show s
@@ -451,8 +453,8 @@ after deptype s =
 -- indroduced.
 --
 -- @since 0.7
-data TreeFold b = TreeFold
-  { foldSingle :: forall t . IsTest t => OptionSet -> TestName -> t -> b
+data TreeFold m b = TreeFold
+  { foldSingle :: forall t . IsTest m t => OptionSet -> TestName -> t -> b
   , foldGroup :: OptionSet -> TestName -> [b] -> b
   -- ^ @since 1.4
   , foldResource :: forall a . OptionSet -> ResourceSpec a -> (IO a -> b) -> b
@@ -473,7 +475,7 @@ data TreeFold b = TreeFold
 -- want to override this for runners/ingredients that execute tests)
 --
 -- @since 0.7
-trivialFold :: Monoid b => TreeFold b
+trivialFold :: Monoid b => TreeFold m b
 trivialFold = TreeFold
   { foldSingle = \_ _ _ -> mempty
   , foldGroup = \_ _ bs -> mconcat bs
@@ -510,12 +512,12 @@ type ForceTestMatch = Any
 --
 -- @since 0.7
 foldTestTree
-  :: forall b . Monoid b
-  => TreeFold b
+  :: forall m b . Monoid b
+  => TreeFold m b
      -- ^ the algebra (i.e. how to fold a tree)
   -> OptionSet
      -- ^ initial options
-  -> TestTree
+  -> TestTree m
      -- ^ the tree to fold
   -> b
 foldTestTree = foldTestTree0 mempty
@@ -523,20 +525,20 @@ foldTestTree = foldTestTree0 mempty
 -- | Like 'foldTestTree', but with a custom (non-Monoid) empty value. Unlike
 -- 'foldTestTree', it is not part of the public API.
 foldTestTree0
-  :: forall b
+  :: forall m b
    . b
      -- ^ "empty" value
-  -> TreeFold b
+  -> TreeFold m b
      -- ^ the algebra (i.e. how to fold a tree)
   -> OptionSet
      -- ^ initial options
-  -> TestTree
+  -> TestTree m
      -- ^ the tree to fold
   -> b
 foldTestTree0 empty (TreeFold fTest fGroup fResource fAfter) opts0 tree0 =
   go (filterByPattern (annotatePath (evaluateOptions opts0 tree0)))
   where
-    go :: AnnTestTree OptionSet -> b
+    go :: AnnTestTree m OptionSet -> b
     go = \case
       AnnEmptyTestTree               -> empty
       AnnSingleTest opts name test   -> fTest opts name test
@@ -545,20 +547,20 @@ foldTestTree0 empty (TreeFold fTest fGroup fResource fAfter) opts0 tree0 =
       AnnAfter opts deptype dep tree -> fAfter opts deptype dep (go tree)
 
 -- | 'TestTree' with arbitrary annotations, e. g., evaluated 'OptionSet'.
-data AnnTestTree ann
+data AnnTestTree m ann
   = AnnEmptyTestTree
   -- ^ Just an empty test tree (e. g., when everything has been filtered out).
-  | forall t . IsTest t => AnnSingleTest ann TestName t
+  | forall t . IsTest m t => AnnSingleTest ann TestName t
   -- ^ Annotated counterpart of 'SingleTest'.
-  | AnnTestGroup ann TestName [AnnTestTree ann]
+  | AnnTestGroup ann TestName [AnnTestTree m ann]
   -- ^ Annotated counterpart of 'TestGroup'.
-  | forall a . AnnWithResource ann (ResourceSpec a) (IO a -> AnnTestTree ann)
+  | forall a . AnnWithResource ann (ResourceSpec a) (IO a -> AnnTestTree m ann)
   -- ^ Annotated counterpart of 'WithResource'.
-  | AnnAfter ann DependencyType Expr (AnnTestTree ann)
+  | AnnAfter ann DependencyType Expr (AnnTestTree m ann)
   -- ^ Annotated counterpart of 'After'.
 
 -- | Annotate 'TestTree' with options, removing 'PlusTestOptions' and 'AskOptions' nodes.
-evaluateOptions :: OptionSet -> TestTree -> AnnTestTree OptionSet
+evaluateOptions :: OptionSet -> TestTree m -> AnnTestTree m OptionSet
 evaluateOptions opts = \case
   SingleTest name test ->
     AnnSingleTest opts name test
@@ -574,10 +576,10 @@ evaluateOptions opts = \case
     AnnAfter opts deptype dep $ evaluateOptions opts tree
 
 -- | Annotate 'AnnTestTree' with paths.
-annotatePath :: AnnTestTree OptionSet -> AnnTestTree (OptionSet, Path)
+annotatePath ::  AnnTestTree m OptionSet -> AnnTestTree m (OptionSet, Path)
 annotatePath = go mempty
   where
-    go :: Seq.Seq TestName -> AnnTestTree OptionSet -> AnnTestTree (OptionSet, Path)
+    go :: Seq.Seq TestName -> AnnTestTree m OptionSet -> AnnTestTree m (OptionSet, Path)
     go path = \case
       AnnEmptyTestTree -> AnnEmptyTestTree
       AnnSingleTest opts name tree ->
@@ -591,7 +593,7 @@ annotatePath = go mempty
         AnnAfter (opts, path) deptype dep (go path tree)
 
 -- | Filter test tree by pattern, replacing leafs with 'AnnEmptyTestTree'.
-filterByPattern :: AnnTestTree (OptionSet, Path) -> AnnTestTree OptionSet
+filterByPattern :: AnnTestTree m (OptionSet, Path) -> AnnTestTree m OptionSet
 filterByPattern = snd . go (Any False)
   where
     mkGroup opts name xs = case filter isNonEmpty xs of
@@ -604,8 +606,8 @@ filterByPattern = snd . go (Any False)
 
     go
       :: ForceTestMatch
-      -> AnnTestTree (OptionSet, Path)
-      -> (TestMatched, AnnTestTree OptionSet)
+      -> AnnTestTree m (OptionSet, Path)
+      -> (TestMatched, AnnTestTree m OptionSet)
     go forceMatch = \case
       AnnEmptyTestTree ->
         (Any False, AnnEmptyTestTree)
@@ -642,7 +644,7 @@ filterByPattern = snd . go (Any False)
           (go forceMatch tree)
 
 -- | Get the list of options that are relevant for a given test tree
-treeOptions :: TestTree -> [OptionDescription]
+treeOptions :: forall m . TestTree m -> [OptionDescription]
 treeOptions =
 
   Prelude.concat .
@@ -653,9 +655,11 @@ treeOptions =
     mempty
 
   where
+    m :: Proxy m
+    m = Proxy
     getTestOptions
-      :: forall t . IsTest t
+      :: forall t . IsTest m t
       => t -> Map.Map TypeRep [OptionDescription]
     getTestOptions t =
       Map.singleton (typeOf t) $
-          witness testOptions t
+          witness (testOptions m) t

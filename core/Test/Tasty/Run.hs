@@ -19,7 +19,7 @@ import Data.List (intercalate)
 import Data.Graph (SCC(..), stronglyConnComp)
 import Data.Sequence (Seq, (|>), (<|), (><))
 import Control.Monad (forever, guard, join, liftM)
-import Control.Monad.IO.Class (liftIO)
+import Control.Monad.IO.Class (liftIO, MonadIO)
 import Control.Monad.Trans.Reader (ReaderT(..), local, ask)
 import Control.Monad.Trans.Writer (execWriterT, tell)
 import Control.Concurrent
@@ -364,9 +364,10 @@ resolveTestActions = go Seq.empty Seq.empty
 -- returned that can be used to clean up resources in case of unexpected
 -- events.
 createTestActions
-  :: OptionSet
-  -> TestTree
-  -> IO ([TestAction Action], Seq Finalizer)
+  :: forall m
+   . OptionSet
+  -> TestTree m
+  -> m ([TestAction Action], Seq Finalizer)
 createTestActions opts0 tree = do
   -- Folding the test tree reduces it to a 'TestActionTree', which is a simplified
   -- version of 'TestTree' that only includes the tests to be run, resources needed
@@ -389,7 +390,7 @@ createTestActions opts0 tree = do
 
   where
     -- * Functions used in 'TreeFold'
-    foldSingle :: IsTest t => OptionSet -> TestName -> t -> Tr
+    foldSingle :: IsTest m t => OptionSet -> TestName -> t -> Tr
     foldSingle opts name test = do
       testStatus <- liftIO $ newTVarIO NotStarted
       (parentPath, testDeps) <- ask
@@ -419,8 +420,8 @@ createTestActions opts0 tree = do
           Independent NonParallel -> foldSequential AllFinish trees
           Dependent depType -> foldSequential depType trees
 
-    foldSequential :: DependencyType -> [Tr] -> ReaderT (Path, Seq Dependency) IO [TestActionTree UnresolvedAction] 
-    foldSequential depType = 
+    foldSequential :: DependencyType -> [Tr] -> ReaderT (Path, Seq Dependency) IO [TestActionTree UnresolvedAction]
+    foldSequential depType =
       fmap snd . mapAccumM (goSeqGroup depType) mempty
 
     -- * Utility functions
@@ -436,7 +437,7 @@ createTestActions opts0 tree = do
       TGroup _ trees    -> mconcat (map collectFinalizers trees)
       TAction _         -> mempty
 
-    goSeqGroup 
+    goSeqGroup
       :: DependencyType
       -> Seq Dependency
       -> Tr
@@ -593,9 +594,9 @@ destroyResource restore (Finalizer doRelease stateVar _) = join . atomically $ d
 applyTopLevelPlusTestOptions
   :: OptionSet
   -- ^ Raw options, typically from the command-line arguments.
-  -> TestTree
+  -> TestTree m
   -- ^ Raw test tree.
-  -> (OptionSet, TestTree)
+  -> (OptionSet, TestTree m)
   -- ^ Extended options and test tree stripped of outer layers of 'PlusTestOptions'.
 applyTopLevelPlusTestOptions opts (PlusTestOptions f tree) =
   applyTopLevelPlusTestOptions (f opts) tree
@@ -611,9 +612,10 @@ applyTopLevelPlusTestOptions opts tree = (opts, tree)
 --
 -- @since 0.10
 launchTestTree
-  :: OptionSet
-  -> TestTree
-  -> (StatusMap -> IO (Time -> IO a))
+  :: MonadIO m
+  => OptionSet
+  -> TestTree m
+  -> (StatusMap -> m (Time -> m a))
     -- ^ A callback. First, it receives the 'StatusMap' through which it
     -- can observe the execution of tests in real time. Typically (but not
     -- necessarily), it waits until all the tests are finished.
@@ -626,7 +628,7 @@ launchTestTree
     -- taken by the test suite. This time includes the time taken to run
     -- all resource initializers and finalizers, which is why it is more
     -- accurate than what could be measured from inside the first callback.
-  -> IO a
+  -> m a
 launchTestTree opts' tree' k0 = do
   -- Normally 'applyTopLevelPlusTestOptions' has been already applied by
   -- 'Test.Tasty.Ingredients.tryIngredients', but 'launchTestTree' is exposed
@@ -636,7 +638,7 @@ launchTestTree opts' tree' k0 = do
   (testActions, fins) <- createTestActions opts tree
   let NumThreads numThreads = lookupOption opts
   (t,k1) <- timed $ do
-     abortTests <- runInParallel numThreads (testAction <$> testActions)
+     abortTests <- liftIO $ runInParallel numThreads (testAction <$> testActions)
      (do let smap = IntMap.fromDistinctAscList $ zip [0..] (testStatus <$> testActions)
          k0 smap)
       `finallyRestore` \restore -> do
@@ -674,11 +676,11 @@ sleepIndefinitely = forever $ threadDelay (10^(7::Int))
 -- | Like 'finally' (which also masks its finalizers), but pass the restore
 -- action to the finalizer.
 finallyRestore
-  :: IO a
+  :: m a
     -- ^ computation to run first
-  -> ((forall c . IO c -> IO c) -> IO b)
+  -> ((forall c . m c -> m c) -> m b)
     -- ^ computation to run afterward (even if an exception was raised)
-  -> IO a
+  -> m a
     -- ^ returns the value from the first computation
 a `finallyRestore` sequel =
   mask $ \restore -> do

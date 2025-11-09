@@ -3,6 +3,7 @@ module Test.Tasty.HUnit.Steps (testCaseSteps) where
 
 import Control.Applicative
 import Control.Exception
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.IORef
 import Data.Foldable
 import Prelude hiding (Foldable(..))
@@ -11,27 +12,27 @@ import Test.Tasty.Providers
 import Test.Tasty.Runners (getTime)
 import Text.Printf (printf)
 
-newtype TestCaseSteps = TestCaseSteps ((String -> IO ()) -> Assertion)
+newtype TestCaseSteps m = TestCaseSteps ((String -> m ()) -> Assertion m)
 
-instance IsTest TestCaseSteps where
+instance MonadIO m => IsTest (TestCaseSteps m) where
   run _ (TestCaseSteps assertionFn) yieldProgress = do
-    ref <- newIORef []
+    ref <- liftIO $ newIORef []
 
     let
-      stepFn :: String -> IO ()
-      stepFn msg = do
+      stepFn :: String -> m ()
+      stepFn msg = liftIO $ do
         tme <- getTime
-        -- The number of steps is not fixed, so we can't 
+        -- The number of steps is not fixed, so we can't
         -- provide the progress percentage.
         -- We also don't provide the timings here, only
         -- at the end.
         yieldProgress (Progress msg 0)
         atomicModifyIORef ref (\l -> ((tme,msg):l, ()))
 
-    hunitResult <- (Right <$> assertionFn stepFn) `catch`
-        \(SomeException ex) -> return $ Left (displayException ex)
+    hunitResult <- (Right <$> assertionFn stepFn)--  `catch`
+        -- \(SomeException ex) -> return $ Left (displayException ex)
 
-    endTime <- getTime
+    endTime <- liftIO $ getTime
 
     maxMsgLength <- foldl' max 0 . map (length . snd) <$> readIORef ref
 
@@ -105,5 +106,5 @@ instance IsTest TestCaseSteps where
 -- a failed test, we know that all /displayed/ steps but the last one were
 -- successful, and the last one failed. The steps /after/ the failed one
 -- are /not displayed/, since they didn't run.
-testCaseSteps :: TestName -> ((String -> IO ()) -> Assertion) -> TestTree
+testCaseSteps :: MonadIO m => TestName -> ((String -> m ()) -> Assertion m) -> TestTree
 testCaseSteps name = singleTest name . TestCaseSteps

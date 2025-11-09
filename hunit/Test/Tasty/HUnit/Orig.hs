@@ -1,4 +1,4 @@
-{-# LANGUAGE FlexibleInstances, TypeSynonymInstances #-}
+{-# LANGUAGE FlexibleInstances, TypeSynonymInstances, MultiParamTypeClasses #-}
 
 -- required for HasCallStack by different versions of GHC
 {-# LANGUAGE ConstraintKinds, FlexibleContexts #-}
@@ -9,6 +9,7 @@ module Test.Tasty.HUnit.Orig where
 
 import qualified Control.Exception as E
 import Control.Monad
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.CallStack
 
 -- Interfaces
@@ -22,7 +23,7 @@ import Data.CallStack
 --
 -- Test cases are composed of a sequence of one or more assertions.
 
-type Assertion = IO ()
+type Assertion m = m ()
 
 -- | Unconditionally signals that a failure has occured.  All
 -- other assertions can be expressed with the form:
@@ -34,10 +35,10 @@ type Assertion = IO ()
 -- @
 
 assertFailure
-  :: HasCallStack
+  :: (MonadIO m, HasCallStack)
   => String -- ^ A message that is displayed with the assertion failure
-  -> IO a
-assertFailure msg = E.throwIO (HUnitFailure location msg)
+  -> m a
+assertFailure msg = liftIO $ E.throwIO (HUnitFailure location msg)
   where
     location :: Maybe SrcLoc
     location = case reverse callStack of
@@ -49,10 +50,10 @@ assertFailure msg = E.throwIO (HUnitFailure location msg)
 
 -- | Asserts that the specified condition holds.
 assertBool
-  :: HasCallStack
+  :: (MonadIO m, HasCallStack)
   => String    -- ^ The message that is displayed if the assertion fails
   -> Bool      -- ^ The condition
-  -> Assertion
+  -> Assertion m
 assertBool msg b = unless b (assertFailure msg)
 
 -- | Asserts that the specified actual value is equal to the expected value.
@@ -62,11 +63,11 @@ assertBool msg b = unless b (assertFailure msg)
 -- If the prefix is the empty string (i.e., @\"\"@), then the prefix is omitted
 -- and only the expected and actual values are output.
 assertEqual
-  :: (Eq a, Show a, HasCallStack)
+  :: (Eq a, Show a, MonadIO m, HasCallStack)
   => String -- ^ The message prefix
   -> a      -- ^ The expected value
   -> a      -- ^ The actual value
-  -> Assertion
+  -> Assertion m
 assertEqual preface expected actual =
   unless (actual == expected) (assertFailure msg)
  where msg = (if null preface then "" else preface ++ "\n") ++
@@ -77,19 +78,19 @@ infix  1 @?, @=?, @?=
 -- | Asserts that the specified actual value is equal to the expected value
 --   (with the /expected/ value on the left-hand side).
 (@=?)
-  :: (Eq a, Show a, HasCallStack)
+  :: (Eq a, Show a, MonadIO m, HasCallStack)
   => a -- ^ The expected value
   -> a -- ^ The actual value
-  -> Assertion
+  -> Assertion m
 expected @=? actual = assertEqual "" expected actual
 
 -- | Asserts that the specified actual value is equal to the expected value
 --   (with the /actual/ value on the left-hand side).
 (@?=)
-  :: (Eq a, Show a, HasCallStack)
+  :: (Eq a, Show a, MonadIO m, HasCallStack)
   => a -- ^ The actual value
   -> a -- ^ The expected value
-  -> Assertion
+  -> Assertion m
 actual @?= expected = assertEqual "" expected actual
 
 -- | An infix and flipped version of 'assertBool'. E.g. instead of
@@ -110,10 +111,10 @@ actual @?= expected = assertEqual "" expected actual
 -- you can write
 --
 -- > doesFileExist "test" @? "File does not exist"
-(@?) :: (AssertionPredicable t, HasCallStack)
+(@?) :: (AssertionPredicable m t, MonadIO m, HasCallStack)
   => t          -- ^ A value of which the asserted condition is predicated
   -> String     -- ^ A message that is displayed if the assertion fails
-  -> Assertion
+  -> Assertion m
 predi @? msg = assertionPredicate predi >>= assertBool msg
 
 -- | An ad-hoc class used to overload the '@?' operator.
@@ -121,13 +122,16 @@ predi @? msg = assertionPredicate predi >>= assertBool msg
 -- The only intended instances of this class are @'Bool'@ and @'IO' 'Bool'@.
 --
 -- You shouldn't need to interact with this class directly.
-class AssertionPredicable t
- where assertionPredicate :: t -> IO Bool
+class AssertionPredicable m t
+ where assertionPredicate :: MonadIO m => t -> m Bool
 
-instance AssertionPredicable Bool
+instance Monad m => AssertionPredicable m Bool
  where assertionPredicate = return
 
-instance (AssertionPredicable t) => AssertionPredicable (IO t)
+instance (AssertionPredicable IO t) => AssertionPredicable IO (IO t)
+ where assertionPredicate = liftIO . (>>= assertionPredicate)
+
+instance (AssertionPredicable m t, MonadIO m) => AssertionPredicable m (m t)
  where assertionPredicate = (>>= assertionPredicate)
 
 
@@ -154,9 +158,9 @@ prependLocation mbloc s =
 -- | Signals an assertion failure if a non-empty message (i.e., a message
 -- other than @\"\"@) is passed.
 assertString
-  :: HasCallStack
+  :: (HasCallStack, MonadIO m)
   => String    -- ^ The message that is displayed with the assertion failure
-  -> Assertion
+  -> Assertion m
 assertString s = unless (null s) (assertFailure s)
 
 -- Overloaded `assert` Function
@@ -172,19 +176,19 @@ assertString s = unless (null s) (assertFailure s)
 --
 -- If more complex arrangements of assertions are needed, @Test@ and
 -- @Testable@ should be used.
-class Assertable t
- where assert :: t -> Assertion
+class Assertable m t
+ where assert :: t -> Assertion m
 
-instance Assertable ()
+instance Monad m => Assertable m ()
  where assert = return
 
-instance Assertable Bool
+instance MonadIO m => Assertable m Bool
  where assert = assertBool ""
 
-instance (Assertable t) => Assertable (IO t)
- where assert = (>>= assert)
+instance (Assertable IO t, MonadIO m) => Assertable m (IO t)
+ where assert = liftIO . (>>= assert)
 
-instance Assertable String
+instance MonadIO m => Assertable m String
  where assert = assertString
 
 
@@ -214,4 +218,3 @@ instance Assertable String
 --
 -- 5. Assert that the conditions evaluated in step 2 are met.
 type AssertionPredicate = IO Bool
-

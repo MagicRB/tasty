@@ -6,6 +6,7 @@ module Test.Tasty.Runners.Utils where
 import Control.Exception
 import Control.Concurrent (mkWeakThreadId, myThreadId)
 import Control.Monad (forM_)
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import Text.Printf
 import Foreign.C (CInt)
 
@@ -105,11 +106,11 @@ instance Exception SignalException
 -- | Measure the time taken by an 'IO' action to run.
 --
 -- @since 1.2.2
-timed :: IO a -> IO (Time, a)
+timed :: MonadIO m => m a -> m (Time, a)
 timed t = do
-  start <- getTime
+  start <- liftIO $ getTime
   !r    <- t
-  end   <- getTime
+  end   <- liftIO $ getTime
   return (end-start, r)
 
 #if MIN_VERSION_base(4,11,0)
